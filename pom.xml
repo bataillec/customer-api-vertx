@@ -47,7 +47,7 @@
         <!-- Optional: the name of an already built image of the app, to skip building the Dockerfile -->
         <e2e.image></e2e.image>
 
-        <mockito.version>5.24.0</mockito.version>
+        <mockito.version>5.25.0</mockito.version>
         <scoverage.plugin.version>2.1.5</scoverage.plugin.version>
         <maven-dependency-plugin.version>3.11.0</maven-dependency-plugin.version>
     </properties>
