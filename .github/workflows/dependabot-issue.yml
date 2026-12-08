@@ -1,10 +1,16 @@
 name: Dependabot issue
 
-# pull_request_target (not pull_request): Dependabot-triggered pull_request runs get a
-# read-only token. Nothing from the PR is checked out or executed, so this is safe.
+# pull_request, not pull_request_target: GitHub blocks the latter on public repositories by default.
+# Dependabot runs get a read-only token unless the permissions below raise it. Nothing from the PR
+# is checked out or executed.
+# synchronize and edited: a Dependabot rebase rewrites the body and drops the "Closes #N" line.
 on:
-  pull_request_target:
-    types: [opened, reopened]
+  pull_request:
+    types: [opened, reopened, synchronize, edited]
+
+# One run at a time per PR, so two events can't open two issues
+concurrency:
+  group: dependabot-issue-${{ github.event.pull_request.number }}
 
 permissions:
   issues: write
@@ -16,7 +22,7 @@ jobs:
     if: github.actor == 'dependabot[bot]'
     runs-on: ubuntu-latest
     steps:
-      - name: Create issue and link it to the PR
+      - name: Create the issue if missing and link it to the PR
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
@@ -24,14 +30,24 @@ jobs:
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_URL: ${{ github.event.pull_request.html_url }}
         run: |
-          issue_url=$(gh issue create \
-            --title "$PR_TITLE" \
-            --label dependencies \
-            --body "Dependabot proposes a dependency update, fixed by #${PR_NUMBER}.
+          marker="fixed by #${PR_NUMBER}."
+          numbers=$(gh api --paginate "repos/${GH_REPO}/issues?labels=dependencies&state=all&per_page=100" \
+            --jq ".[] | select(.pull_request == null and ((.body // \"\") | contains(\"${marker}\"))) | .number")
+          issue_number=${numbers%%$'\n'*}
+
+          if [ -z "$issue_number" ]; then
+            issue_url=$(gh issue create \
+              --title "$PR_TITLE" \
+              --label dependencies \
+              --body "Dependabot proposes a dependency update, ${marker}
 
           ${PR_URL}")
-          issue_number=${issue_url##*/}
+            issue_number=${issue_url##*/}
+          fi
+
           body=$(gh pr view "$PR_NUMBER" --json body -q .body)
-          gh pr edit "$PR_NUMBER" --body "${body}
+          if ! grep -qE "Closes #${issue_number}([^0-9]|$)" <<<"$body"; then
+            gh pr edit "$PR_NUMBER" --body "${body}
 
           Closes #${issue_number}"
+          fi
