@@ -181,6 +181,20 @@ class AuditKafkaIT extends AnyWordSpec with Matchers with AppFixture {
   }
 
   "the ordering" should {
+    "be kept for a burst on one customer, which the relay sends without waiting between events" in {
+      val id = newCustomerId()
+      api.subscribe(id, "FREE_TIER").status shouldBe 201
+      val pool = Executors.newFixedThreadPool(8)
+      try {
+        val calls = (1 to 200).map(_ => pool.submit(() => api.consume(id, "API_CALLS_MONTHLY", 1).status shouldBe 200))
+        calls.foreach(_.get(120, TimeUnit.SECONDS))
+      } finally pool.shutdown()
+
+      val consumed = probe.awaitEvents(id, 202).filter(_.eventType == "QUOTA_CONSUMED")
+
+      consumed.map(_.json.getLong("consumed_quota").longValue) shouldBe (1L to 200L).toList
+    }
+
     "be kept per customer, on one partition, whatever the other customers do" in {
       val pool = Executors.newFixedThreadPool(8)
       val ids =

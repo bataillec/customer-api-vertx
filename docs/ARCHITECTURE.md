@@ -412,22 +412,21 @@ sequenceDiagram
     loop every OUTBOX_POLL_INTERVAL_MS, at once while batches are full
         RL ->> DB: pg_try_advisory_lock (once: the leader keeps its connection)
         RL ->> DB: SELECT unsent rows ORDER BY id LIMIT OUTBOX_BATCH_SIZE
-        loop each customer in parallel, its rows one after the other
+        loop each row, without waiting for the previous acknowledgement
             RL ->> KW: audit(payload)
             KW ->> K: producer.send(topic, key=customer_id, value=payload) acks=all, idempotent
-            alt failure
-                K -->> KW: error
-                RL ->> RL: stop this customer here: its next rows wait for the next round
-            end
         end
-        RL ->> DB: UPDATE outbox SET sent_at = now() WHERE id = ANY(the rows acknowledged)
+        K -->> RL: acknowledgements or errors, all awaited
+        RL ->> DB: UPDATE outbox SET sent_at = now() WHERE id = ANY(each customer's rows before its first failure)
     end
     RL ->> DB: once a minute: DELETE rows sent more than OUTBOX_RETENTION_DAYS ago
 ```
 
 - **Order.** `outbox.id` is assigned under the customer row lock, so it grows with the commit order of one customer.
-  The relay reads by `id`, and sends a customer's rows one after the other, each acknowledged before the next. Records
-  of one customer share a key, hence a partition.
+  The relay reads by `id` and sends a batch without waiting between records. Records of one customer share a key, hence
+  a partition, and the idempotent producer (at most 5 requests in flight) keeps their order, retries included. If a send
+  fails for good, the customer's rows are sent again from that one. A later row that Kafka had already accepted is then
+  published twice, and its first copy is ahead of the failed event.
 - **One relay at a time.** Several `audit` processes may run: the one that holds the Postgres advisory lock (on a
   connection of its own) relays, the others retry every 5 s. If the leader dies, its connection closes, the lock is
   released and another one takes over. `FOR UPDATE SKIP LOCKED` was not used: with several relays it would let a later

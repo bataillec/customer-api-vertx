@@ -11,9 +11,10 @@ import scala.jdk.CollectionConverters.*
   * Delivery is at-least-once: a crash between the Kafka acknowledgement and `markSent` publishes the row again, with
   * the same `event_id`, so consumers deduplicate on it.
   *
-  * Only the leader of the [[OutboxStore]] relays. Inside a batch, the rows of one customer are sent one after the
-  * other, each acknowledged before the next, and stop at the first failure: a later event can never overtake an
-  * earlier one. Different customers go in parallel.
+  * Only the leader of the [[OutboxStore]] relays. The rows of a batch are all sent without waiting for each other:
+  * the idempotent producer keeps the order of one key. A customer's rows are marked sent only up to its first failure,
+  * and the rest is sent again, in order. A row after the failed one may have reached Kafka already: it is then
+  * published twice, and its first copy is ahead of the failed event.
   */
 class OutboxRelay(
     vertx: Vertx,
@@ -87,21 +88,26 @@ class OutboxRelay(
     }
   }
 
-  /** Sends the rows one after the other, and stops at the first failure. Never fails: it returns the ids that were sent. */
-  private def sendInOrder(rows: List[OutboxRow]): Future[List[Long]] = rows match {
-    case Nil          => Future.succeededFuture(Nil)
-    case row :: rest =>
+  /** Sends the rows of one customer, in order, without waiting between them. Never fails: it returns the ids to mark
+    * sent, those before the first failure.
+    */
+  private def sendInOrder(rows: List[OutboxRow]): Future[List[Long]] = {
+    // The calls are made in the order of the rows, which is the order the producer appends them in
+    val sends = rows.map { row =>
       sink
         .audit(row.payload)
-        .map[Boolean](_ => true)
-        .recover { e =>
-          logger.warn("Failed to publish the outbox event {} of customer {}: {}", row.id, row.customerId, e.getMessage)
-          Future.succeededFuture[Boolean](false)
-        }
-        .compose { sent =>
-          if (sent) sendInOrder(rest).map(row.id :: _)
-          else Future.succeededFuture[List[Long]](Nil)
-        }
+        .map[Option[Throwable]](_ => None)
+        .recover(e => Future.succeededFuture(Some(e)))
+    }
+    Future.all(sends.asJava).map { all =>
+      val acked = rows.indices.takeWhile(i => all.resultAt[Option[Throwable]](i).isEmpty).size
+      if (acked < rows.size) {
+        val row = rows(acked)
+        val e   = all.resultAt[Option[Throwable]](acked).get
+        logger.warn("Failed to publish the outbox event {} of customer {}: {}", row.id, row.customerId, e.getMessage)
+      }
+      rows.take(acked).map(_.id)
+    }
   }
 
   private def prune(): Future[Unit] = {

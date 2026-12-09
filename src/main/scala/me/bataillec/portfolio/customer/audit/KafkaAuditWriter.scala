@@ -36,7 +36,9 @@ object KafkaAuditWriter {
       "key.serializer"     -> "org.apache.kafka.common.serialization.StringSerializer",
       "value.serializer"   -> "org.apache.kafka.common.serialization.StringSerializer",
       "acks"               -> "all",
-      "enable.idempotence" -> "true"
+      "enable.idempotence" -> "true",
+      // The relay sends a customer's events without waiting between them: above 5, a retry could reorder them
+      "max.in.flight.requests.per.connection" -> "5"
     )
     val adminConfig = Map(
       "bootstrap.servers"       -> config.kafkaBootstrapServers,
