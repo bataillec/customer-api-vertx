@@ -1,6 +1,6 @@
 package me.bataillec.portfolio.customer.unit.audit
 
-import io.vertx.core.{Future, Vertx}
+import io.vertx.core.{Future, Promise, Vertx}
 import me.bataillec.portfolio.customer.audit.*
 import me.bataillec.portfolio.customer.support.FutureUtils.{await, failureOf}
 import org.scalatest.BeforeAndAfterAll
@@ -98,14 +98,39 @@ class OutboxRelaySpec extends AnyWordSpec with Matchers with BeforeAndAfterAll {
       store.sent.toList shouldBe List(1L, 2L)
     }
 
-    "keep the order of one customer when an event fails: nothing after it is sent" in {
+    "send the events of one customer without waiting for the acknowledgement of the previous one" in {
       val store = new FakeStore(List(row(1, ca), row(2, ca), row(3, ca)))
-      val sink  = new FakeSink(failing = Set("event-2"))
+      val acks  = ListBuffer.empty[Promise[Void]]
+      val sink  = new FakeSink {
+        override def audit(msg: String): Future[Void] = {
+          published += msg
+          val ack = Promise.promise[Void]()
+          acks += ack
+          ack.future()
+        }
+      }
 
-      await(relay(store, sink).step()) shouldBe 200L
+      val round = relay(store, sink).step()
 
-      sink.published.toList shouldBe List("event-1")
-      store.sent.toList shouldBe List(1L)
+      sink.published.toList shouldBe List("event-1", "event-2", "event-3")
+      store.sent shouldBe empty // nothing is marked before the acknowledgements
+
+      acks.reverse.foreach(_.complete())
+      await(round)
+      store.sent.toList shouldBe List(1L, 2L, 3L)
+    }
+
+    "mark only what precedes the first failure of a customer, so that the rest is sent again in order" in {
+      val store = new FakeStore(List(row(1, ca), row(2, ca), row(3, ca)))
+
+      await(relay(store, new FakeSink(failing = Set("event-2"))).step()) shouldBe 200L
+
+      store.sent.toList shouldBe List(1L) // event-3 was acknowledged, but is not marked
+
+      val sink = new FakeSink
+      await(relay(store, sink).step())
+
+      sink.published.toList shouldBe List("event-2", "event-3")
     }
 
     "not let the failure of one customer hold back another" in {
@@ -114,7 +139,7 @@ class OutboxRelaySpec extends AnyWordSpec with Matchers with BeforeAndAfterAll {
 
       await(relay(store, sink).step())
 
-      sink.published.toList shouldBe List("event-2", "event-4")
+      sink.published.toList should contain theSameElementsAs List("event-2", "event-3", "event-4")
       store.sent.toList should contain theSameElementsAs List(2L, 4L)
     }
 
